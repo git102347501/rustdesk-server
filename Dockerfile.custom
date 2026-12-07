@@ -1,0 +1,16 @@
+FROM rust:1-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config clang libclang-dev cmake make g++ protobuf-compiler git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY . .
+RUN cargo test --lib
+RUN cargo build --release --bin hbbs --bin hbbr
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/target/release/hbbs /usr/bin/hbbs
+COPY --from=builder /app/target/release/hbbr /usr/bin/hbbr
+ENV HOME=/root
+WORKDIR /root

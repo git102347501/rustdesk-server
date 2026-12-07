@@ -31,7 +31,7 @@ use hbb_common::{
     AddrMangle, ResultType,
 };
 use ipnetwork::Ipv4Network;
-use sodiumoxide::crypto::sign;
+use sodiumoxide::crypto::{box_, sign};
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -51,7 +51,7 @@ const REG_TIMEOUT: i64 = 30_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
-    TcpStream(TcpStreamSink),
+    TcpStream(TcpStreamSink, Option<hbb_common::tcp::Encrypt>),
     Ws(WsSink),
 }
 type Sender = mpsc::UnboundedSender<Data>;
@@ -928,8 +928,13 @@ impl RendezvousServer {
         if let Some(sink) = sink.as_mut() {
             if let Ok(bytes) = msg.write_to_bytes() {
                 match sink {
-                    Sink::TcpStream(s) => {
-                        allow_err!(s.send(Bytes::from(bytes)).await);
+                    Sink::TcpStream(s, tx_cipher) => {
+                        let out = if let Some(cipher) = tx_cipher.as_mut() {
+                            Bytes::from(cipher.enc(&bytes))
+                        } else {
+                            Bytes::from(bytes)
+                        };
+                        allow_err!(s.send(out).await);
                     }
                     Sink::Ws(ws) => {
                         allow_err!(ws.send(tungstenite::Message::Binary(Bytes::from(bytes))).await);
@@ -1308,9 +1313,75 @@ impl RendezvousServer {
         } else {
             let mut framed = Framed::new(stream, BytesCodec::new());
             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
-            let (a, mut b) = framed.split();
-            sink = Some(Sink::TcpStream(a));
-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+            let (mut a, mut b) = framed.split();
+            let mut eph_sk = None;
+            if let Some(sk) = self.inner.sk.as_ref() {
+                let (mut eph_pk, eph_sk_) = box_::gen_keypair();
+                eph_pk.0[31] &= 0x7f; // Keep legacy v0 KeyExchange compatibility with 1.5.x+ clients
+                let signed_pk = sign::sign(&eph_pk.0, sk);
+                let mut msg_out = RendezvousMessage::new();
+                msg_out.set_key_exchange(KeyExchange {
+                    keys: vec![signed_pk.into()],
+                    ..Default::default()
+                });
+                if let Ok(bytes) = msg_out.write_to_bytes() {
+                    if matches!(timeout(3_000, a.send(Bytes::from(bytes))).await, Ok(Ok(()))) {
+                        eph_sk = Some(eph_sk_);
+                    }
+                }
+            }
+            sink = Some(Sink::TcpStream(a, None));
+            let mut rx_cipher: Option<hbb_common::tcp::Encrypt> = None;
+            let mut first_msg = true;
+            while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
+                if let Some(cipher) = rx_cipher.as_mut() {
+                    if let Err(err) = cipher.dec(&mut bytes) {
+                        log::warn!("TCP decrypt failed from {addr}: {err}");
+                        break;
+                    }
+                } else if first_msg {
+                    first_msg = false;
+                    if let Some(our_sk_b) = eph_sk.take() {
+                        if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
+                            if let Some(rendezvous_message::Union::KeyExchange(ex)) = msg_in.union {
+                                if ex.keys.len() == 2 {
+                                    match hbb_common::tcp::Encrypt::decode(
+                                        &ex.keys[1],
+                                        &ex.keys[0],
+                                        &our_sk_b,
+                                    ) {
+                                        Ok(sym_key) => {
+                                            rx_cipher =
+                                                Some(hbb_common::tcp::Encrypt::new(sym_key.clone()));
+                                            if let Some(Sink::TcpStream(_, tx_cipher)) =
+                                                sink.as_mut()
+                                            {
+                                                *tx_cipher =
+                                                    Some(hbb_common::tcp::Encrypt::new(sym_key));
+                                            }
+                                            log::debug!(
+                                                "TCP connection from {addr} secured via KeyExchange"
+                                            );
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            log::warn!(
+                                                "KeyExchange decode failed from {addr}: {err}"
+                                            );
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    log::warn!(
+                                        "Invalid KeyExchange keys len {} from {addr}",
+                                        ex.keys.len()
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                     break;
                 }
@@ -1606,5 +1677,122 @@ mod tests {
             assert_eq!(lock.front().unwrap().to_id, format!("peer{}", max % 31));
             assert_eq!(lock.back().unwrap().to_id, format!("peer{}", (max * 2 - 1) % 31));
         }
+    }
+
+    async fn test_server_and_listener(
+        sk: Option<sign::SecretKey>,
+    ) -> (SocketAddr, tempfile::NamedTempFile, tokio::task::JoinHandle<()>) {
+        static DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = DB_LOCK.lock().await;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::env::set_var("DB_URL", tmp.path());
+        let pm = PeerMap::new().await.unwrap();
+        std::env::remove_var("DB_URL");
+        drop(_guard);
+
+        let (tx, _rx) = mpsc::unbounded_channel::<Data>();
+        let rs = RendezvousServer {
+            tcp_punch: Arc::new(Mutex::new(HashMap::new())),
+            pm,
+            tx,
+            relay_servers: Default::default(),
+            relay_servers0: Default::default(),
+            rendezvous_servers: Arc::new(vec![]),
+            inner: Arc::new(Inner {
+                serial: 0,
+                version: String::new(),
+                software_url: String::new(),
+                mask: None,
+                local_ip: String::new(),
+                sk,
+            }),
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (stream, peer_addr) = listener.accept().await.unwrap();
+            let mut srv = rs.clone();
+            let _ = srv.handle_listener_inner(stream, peer_addr, "", false).await;
+        });
+        (addr, tmp, handle)
+    }
+
+    #[hbb_common::tokio::test]
+    async fn secure_tcp_key_exchange_roundtrip() {
+        let (pk, sk) = sign::gen_keypair();
+        let (addr, _tmp, handle) = test_server_and_listener(Some(sk)).await;
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut client = FramedStream::from(tcp, addr);
+
+        let bytes = client.next_timeout(3_000).await.unwrap().unwrap();
+        let msg_in = RendezvousMessage::parse_from_bytes(&bytes).unwrap();
+        let ex = match msg_in.union {
+            Some(rendezvous_message::Union::KeyExchange(ex)) => ex,
+            other => panic!("expected KeyExchange, got {other:?}"),
+        };
+        assert_eq!(ex.keys.len(), 1);
+        let their_pk_bytes = sign::verify(&ex.keys[0], &pk).unwrap();
+        assert_eq!(their_pk_bytes.len(), 32);
+        assert_eq!(their_pk_bytes[31] & 0x80, 0);
+
+        let mut their_pk = [0u8; 32];
+        their_pk.copy_from_slice(&their_pk_bytes);
+        let (client_pk, client_sk) = box_::gen_keypair();
+        let sym_key = sodiumoxide::crypto::secretbox::gen_key();
+        let nonce = box_::Nonce([0u8; box_::NONCEBYTES]);
+        let sealed = box_::seal(&sym_key.0, &nonce, &box_::PublicKey(their_pk), &client_sk);
+
+        let mut msg_out = RendezvousMessage::new();
+        msg_out.set_key_exchange(KeyExchange {
+            keys: vec![client_pk.0.to_vec().into(), sealed.into()],
+            ..Default::default()
+        });
+        client.send(&msg_out).await.unwrap();
+        client.set_key(hbb_common::tcp::Encrypt::new(sym_key).0);
+
+        let mut nat_req = RendezvousMessage::new();
+        nat_req.set_test_nat_request(TestNatRequest::default());
+        client.send(&nat_req).await.unwrap();
+
+        let resp_bytes = client.next_timeout(3_000).await.unwrap().unwrap();
+        let resp = RendezvousMessage::parse_from_bytes(&resp_bytes).unwrap();
+        match resp.union {
+            Some(rendezvous_message::Union::TestNatResponse(tnr)) => {
+                assert!(tnr.port > 0);
+            }
+            other => panic!("expected TestNatResponse, got {other:?}"),
+        }
+        handle.await.unwrap();
+    }
+
+    #[hbb_common::tokio::test]
+    async fn plaintext_tcp_skips_initial_key_exchange() {
+        let (_pk, sk) = sign::gen_keypair();
+        let (addr, _tmp, handle) = test_server_and_listener(Some(sk)).await;
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut client = FramedStream::from(tcp, addr);
+
+        let mut nat_req = RendezvousMessage::new();
+        nat_req.set_test_nat_request(TestNatRequest::default());
+        client.send(&nat_req).await.unwrap();
+
+        let mut got_nat = false;
+        for _ in 0..2 {
+            let bytes = client.next_timeout(3_000).await.unwrap().unwrap();
+            let msg = RendezvousMessage::parse_from_bytes(&bytes).unwrap();
+            match msg.union {
+                Some(rendezvous_message::Union::KeyExchange(_)) => continue,
+                Some(rendezvous_message::Union::TestNatResponse(tnr)) => {
+                    assert!(tnr.port > 0);
+                    got_nat = true;
+                    break;
+                }
+                other => panic!("unexpected msg {other:?}"),
+            }
+        }
+        assert!(got_nat);
+        handle.await.unwrap();
     }
 }
